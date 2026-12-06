@@ -1,23 +1,6 @@
 #!/usr/bin/env node
-// Runs the installed LangWatch CLI for one plugin hook event. The plugin has
-// no hook logic of its own: `hooks/hooks.json` runs this file with the event
-// name, and this file runs the matching CLI command with the hook's stdin, so
-// a hook fix reaches plugin users with the CLI itself.
-//
-// The CLI is looked up in two places, in order: the node binary and entry
-// script the CLI recorded about itself in its config (a Claude Code started
-// from a desktop app has a PATH with no version manager on it), then
-// `langwatch` on PATH. A recorded path that no longer exists is skipped.
-//
-// Both CLI commands accept and ignore arguments they do not know and always
-// exit zero, and this file exits zero whatever the CLI did, so a plugin from
-// any version runs with a CLI from any version and a hook is never why a
-// session broke.
-//
-// This file shares contracts with the CLI, never code: the two constants
-// below are pinned against the SDK by
+// Launcher constants are pinned against the SDK by
 // sdks/typescript/src/cli/__tests__/plugin-launcher-contract.unit.test.ts.
-// Importing anything from the SDK here would bring a build step back.
 import { spawn } from "node:child_process";
 import {
   accessSync,
@@ -44,6 +27,7 @@ const CLI_CONFIG = {
 const CLI_COMMANDS = {
   "session-context": ["ingest", "hook", "claude-code"],
   "session-guidance": ["ingest", "guidance", "claude-code"],
+  "session-end": ["ingest", "hook", "claude-code"],
 };
 
 // Claude Code exports these into every hook it runs. Another Agent Plugins
@@ -53,8 +37,7 @@ const CLAUDE_MARKERS = ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PROJECT_
 const NOT_INSTALLED =
   "LangWatch: the langwatch CLI is not installed, so this session's repository and branch are not being recorded. Install it with `npm install -g langwatch`, then run `langwatch login`.";
 
-const configPath = () =>
-  process.env[CLI_CONFIG.envVar] || join(homedir(), ...CLI_CONFIG.path);
+const configPath = () => process.env[CLI_CONFIG.envVar] || join(homedir(), ...CLI_CONFIG.path);
 
 function recordedCli() {
   try {
@@ -95,7 +78,10 @@ const readStdin = () =>
     let raw = "";
     const done = () => resolve(raw);
     setTimeout(done, 1_000).unref();
-    process.stdin.on("data", (chunk) => (raw += chunk)).on("end", done).on("error", done);
+    process.stdin
+      .on("data", (chunk) => (raw += chunk))
+      .on("end", done)
+      .on("error", done);
   });
 
 // One line, once per session, only where Claude Code reads it as context.
@@ -123,15 +109,44 @@ async function notifyNotInstalled() {
   );
 }
 
+// Claude Code cancels a plugin's SessionEnd hook after about 1.5 seconds and says so in
+// the terminal, so the CLI outlives the launcher here. Only a session that kept no
+// transcript needs it: that is how the CLI tells a tool's own run from a conversation.
+async function reportSessionEnd(cli, command) {
+  const raw = await readStdin();
+  let transcript;
+  try {
+    transcript = JSON.parse(raw).transcript_path;
+  } catch {
+    return;
+  }
+  if (!transcript || existsSync(transcript)) return;
+  const child = spawn(cli[0], [...cli.slice(1), ...command], {
+    stdio: ["pipe", "ignore", "ignore"],
+    shell: cli[0].endsWith(".cmd"),
+    detached: true,
+    windowsHide: true,
+  });
+  await new Promise((resolve) => {
+    child.on("error", resolve);
+    child.stdin.on("error", resolve);
+    child.stdin.end(raw, resolve);
+  });
+  child.unref();
+}
+
 async function main() {
   const hook = process.argv[2];
   const command = CLI_COMMANDS[hook];
   if (!command || !CLAUDE_MARKERS.some((name) => (process.env[name] ?? "").trim())) return;
+  // Grok runs Claude Code's plugin hooks with Claude's markers set; its own hook reports.
+  if ((process.env.GROK_HOOK_EVENT ?? "").trim()) return;
   const cli = recordedCli() ?? cliOnPath();
   if (!cli) {
     if (hook === "session-context") await notifyNotInstalled();
     return;
   }
+  if (hook === "session-end") return reportSessionEnd(cli, command);
   const child = spawn(cli[0], [...cli.slice(1), ...command], {
     stdio: "inherit",
     shell: cli[0].endsWith(".cmd"),
@@ -142,6 +157,5 @@ async function main() {
 // The exit is forced rather than left to the event loop: reading stdin refs
 // that handle, and a client that never closes the pipe would otherwise keep
 // the hook alive past its answer. Everything written above is drained first.
-main()
-  .catch(() => undefined)
-  .finally(() => process.exit(0));
+await main().catch(() => undefined);
+process.exit(0);
